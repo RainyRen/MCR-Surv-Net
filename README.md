@@ -24,18 +24,22 @@ MCR-Surv Net 是一个面向医学影像组学与病理图像融合的生存分�
 │   ├── file_process.py                # 文件读取工具
 │   └── logger.py                      # 日志工具
 ├── model.py                           # 模型构建与预训练权重加载
+├── setting.py                         # 分割评估命令行配置
+├── datasets/brains18.py               # NIfTI 分割数据集
 ├── extract_features.py                # NIfTI MRI 特征提取
 ├── wsi_feature_extraction.py          # WSI patch 特征提取
+├── survival_pipeline.py               # 特征选择、融合与生存评估
+├── molecular_analysis.py              # 表达矩阵和单细胞输入的后续分析
 └── test.py                            # 分割结果测试与 Dice 评估
 ```
 
 ## 环境准备
 
-建议使用 Python 3.9+ 和 CUDA 环境运行深度学习相关代码。主要依赖包括：
+建议使用 Python 3.9+ 和 CUDA 环境运行深度学习相关代码。固定版本依赖见
+[`requirements.txt`](requirements.txt)：
 
 ```bash
-pip install torch torchvision numpy scipy nibabel pandas \
-    scikit-image pillow timm huggingface_hub openslide-python
+pip install -r requirements.txt
 ```
 
 `openslide-python` 还需要系统安装 OpenSlide。例如在 Ubuntu/Debian 上：
@@ -56,7 +60,11 @@ sudo apt-get install openslide-tools
 - 与图像尺寸一致的 ROI 掩膜：NIfTI 格式
 - 3D ResNet/MedicalNet 预训练权重
 
-脚本会对图像进行百分位裁剪、归一化、ROI 掩膜和尺寸缩放，默认输入尺寸为 `D × H × W = 40 × 400 × 400`，并保存为 NumPy 特征文件。
+脚本对 MRI 执行 N4 bias field correction、肿瘤 VOI 内 Z-score normalization，
+按 NIfTI affine 估计的原始 spacing 重采样到目标 spacing，并对 VOI 做三次插值
+缩放。默认输入尺寸为 `D × H × W = 40 × 400 × 400`，并保存为 NumPy 特征文件。
+N4 需要 `SimpleITK`，所有标准化参数均从当前 VOI 计算；若要进行严格的跨队列
+训练/验证隔离，应在训练队列拟合外部标准化器后锁定参数。
 
 ### WSI 特征提取
 
@@ -72,7 +80,12 @@ data/wsis/
 data/features/
 ```
 
-脚本使用缩略图上的 Otsu 阈值筛选组织区域，在 level 0 以 `256 × 256` patch 读取组织，并通过 UNI 生成 patch-level 特征。已有的 `*_features.pt` 文件会被跳过。
+脚本使用 HSV 饱和度/亮度规则筛选组织区域，并在无组织时回退到 Otsu 阈值；
+在 level 0 以 `256 × 256` patch 读取组织，通过 UNI 生成 patch-level 特征。
+代码提供可加载训练后参数的 `AttentionPool` 模块；只有传入
+`--attention-checkpoint` 时才会生成患者级 attention pooling 结果，未训练的
+attention 层不会被自动用于生成研究结果。Vahadane 归一化需要安装可选的
+`torchstain`，并在代码配置中显式启用
 
 ## 使用示例
 
@@ -105,13 +118,44 @@ python wsi_feature_extraction.py
 ```
 
 如需修改输入输出目录，可在脚本入口处调整 `INPUT_DIR` 和 `OUTPUT_DIR`。
+也可以通过命令行显式选择染色归一化：
 
-## 注意事项
+```bash
+python wsi_feature_extraction.py --input-dir data/wsis \
+    --output-dir data/features --stain-normalization vahadane \
+    --target-stain path/to/reference_he.png \
+    --attention-checkpoint path/to/attention_pool.pt
+```
 
-- 当前仓库主要包含模型定义和 MRI/WSI 特征提取脚本；完整的训练配置、数据集实现、Cox 融合训练代码和预训练权重需要根据实际实验环境补充。
-- `test.py` 依赖 `setting.py` 和 `datasets.brains18`，运行前请确保这些模块及对应数据列表文件已准备好。
-- MRI 与 WSI 特征应通过患者 ID 或其他稳定键进行配对，再与临床变量合并，避免数据泄漏。
-- 预训练权重、患者数据和 WSI 通常不应提交到代码仓库，请按项目数据管理规范单独保存。
+### 生存分析
+
+```bash
+python survival_pipeline.py \
+    --table data/patient_features.csv \
+    --modality-columns rad_score path_score \
+    --clinical-columns ALP
+```
+
+脚本按四个阶段执行：训练集单变量 Cox（P < 0.05）、按训练集 C-index 保留
+相关特征对中更优者、10-fold LASSO-Cox 选择惩罚参数，以及训练集多变量 Cox
+late fusion。标准化、筛选和模型均只在训练集拟合；如果 CSV 提供
+`train`、`internal_validation`、`external_test` 标签列，可用
+`--split-column` 对两个验证队列分别输出结果。输出包括风险分数、固定时间点
+AUC、C-index、Kaplan-Meier log-rank P 值和 decision curve。
+
+### 分子和单细胞后续分析
+
+`molecular_analysis.py` 接受样本/细胞 × 基因的 CSV 和行对齐的 metadata CSV，
+输出目标基因比较、cluster marker 统计、细胞计数与比例
+
+## 尚未随仓库发布的研究资产
+
+- 患者 MRI/WSI、临床表、转录组和单细胞数据不能由代码仓库推断或补造；
+- MedicalNet/UNI 权重受其发布条款和文件大小限制，需按 `--pretrain_path` 或
+  Hugging Face 权限单独获取，仓库不包含伪造权重；
+- 转录组和单细胞分析需要原始矩阵、注释、批次校正和统计分析协议。
+- 若论文确实使用不同的 WSI 染色归一化、attention pooling、MRI 重采样或特征
+  选择阈值，应将真实配置文件、随机种子、训练/验证划分和权重清单一并发布。
 
 ## 许可证
 
